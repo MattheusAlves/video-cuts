@@ -11,6 +11,23 @@ import (
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
+func TestParseCandidatesKeepsDecodableClips(t *testing.T) {
+	raw := `{"clips":[{"start":488.2,"end":529},"unexpected text",null,{"score":"bad"},{"start":540,"end":590}]}`
+	got, err := ParseCandidates(Config{}, "source", "video", raw)
+	if err != nil || len(got) != 2 || got[0].Start != 488.2 || got[1].Start != 540 {
+		t.Fatalf("expected both decodable clips in order, got %+v, %v", got, err)
+	}
+}
+
+func TestParseCandidatesRejectsWhollyMalformedList(t *testing.T) {
+	if _, err := ParseCandidates(Config{}, "source", "video", `{"clips":[null,"unexpected text"]}`); err == nil {
+		t.Fatal("expected malformed entries to surface as an error")
+	}
+	if _, err := ParseCandidates(Config{}, "source", "video", `{"clips":[]}`); err != nil {
+		t.Fatalf("empty selection should succeed: %v", err)
+	}
+}
+
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSelectRejectsTranscriptWithoutWordTimestamps(t *testing.T) {
@@ -83,14 +100,48 @@ func (p testChatProvider) Complete(context.Context, string, string) (string, err
 func TestReviewStoriesRejectsIncompleteAndMissingReviews(t *testing.T) {
 	candidates := []Candidate{{Start: 0, End: 50}, {Start: 60, End: 110}}
 	tr := Transcript{Words: storyWords(0, 60)}
-	provider := testChatProvider{response: `{"reviews":[{"index":0,"complete":false},{"index":1,"complete":true}]}`}
+	provider := testChatProvider{response: `{"reviews":[{"index":0,"complete":false},{"index":1,"complete":true,"hook_strong":true,"open_loop":"qual o resultado?","payoff_quote":"final chegou"}]}`}
 	got, err := reviewStories(context.Background(), provider, candidates, tr)
 	if err != nil || len(got) != 1 || got[0].Start != 60 {
 		t.Fatalf("reviewed=%+v err=%v", got, err)
 	}
-	provider.response = `{"reviews":[{"index":0,"complete":true}]}`
+	provider.response = `{"reviews":[{"index":0,"complete":true,"hook_strong":true,"open_loop":"qual o resultado?","payoff_quote":"final chegou"}]}`
 	if _, err := reviewStories(context.Background(), provider, candidates, tr); err == nil {
 		t.Fatal("missing review accepted")
+	}
+}
+
+func TestReviewStoriesRequiresGroundedPayoff(t *testing.T) {
+	candidates := []Candidate{{Start: 0, End: 50}}
+	tr := Transcript{Words: storyWords(0)}
+	for _, response := range []string{
+		`{"reviews":[{"index":0,"complete":true,"hook_strong":true}]}`,
+		`{"reviews":[{"index":0,"complete":true,"hook_strong":true,"open_loop":"qual decisão?","payoff_quote":"decisão fora do corte"}]}`,
+	} {
+		got, err := reviewStories(context.Background(), testChatProvider{response: response}, candidates, tr)
+		if err == nil && len(got) != 0 {
+			t.Fatalf("ungrounded payoff accepted: %+v", got)
+		}
+	}
+}
+
+func TestReviewStoriesRejectsPayoffOnlyAtOpening(t *testing.T) {
+	c := Candidate{Start: 0, End: 50}
+	tr := Transcript{Words: storyWords(0)}
+	provider := testChatProvider{response: `{"reviews":[{"index":0,"complete":true,"hook_strong":true,"open_loop":"qual o resultado?","payoff_quote":"começo claro"}]}`}
+	got, err := reviewStories(context.Background(), provider, []Candidate{c}, tr)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("opening accepted as payoff: %+v, %v", got, err)
+	}
+}
+
+func TestStoryEvidenceRejectsCutInsideSentence(t *testing.T) {
+	words := storyWords(0)
+	words[len(words)-1].Word = "chegou"
+	words = append(words, Word{Word: "porque", Start: 50.1, End: 50.4}, Word{Word: "decidiu.", Start: 50.4, End: 51})
+	c := Candidate{Start: 0, End: 50, Story: StoryEvidence{SetupQuote: "começo claro", DevelopmentQuote: "algo mudou", ConclusionQuote: "final chegou"}}
+	if hasStoryEvidence(c, words) {
+		t.Fatal("sentence continuing immediately after cut accepted")
 	}
 }
 
@@ -101,7 +152,7 @@ func TestSelectWindowsDeduplicatesAndRejectsOutOfWindow(t *testing.T) {
 		requests++
 		bodyBytes, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(bodyBytes), "Avalie cada corte") {
-			body := fmt.Sprintf(`{"choices":[{"message":{"content":%q}}]}`, `{"reviews":[{"index":0,"complete":true},{"index":1,"complete":true}]}`)
+			body := fmt.Sprintf(`{"choices":[{"message":{"content":%q}}]}`, `{"reviews":[{"index":0,"complete":true,"hook_strong":true,"open_loop":"qual o resultado?","payoff_quote":"final chegou"},{"index":1,"complete":true,"hook_strong":true,"open_loop":"qual o resultado?","payoff_quote":"final chegou"}]}`)
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 		}
 		if r.Header.Get("x-opencode-session") == "" {
@@ -140,7 +191,7 @@ func TestSelectResumesCompletedWindowAfterFailure(t *testing.T) {
 		requests++
 		bodyBytes, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(bodyBytes), "Avalie cada corte") {
-			body := fmt.Sprintf(`{"choices":[{"message":{"content":%q}}]}`, `{"reviews":[{"index":0,"complete":true},{"index":1,"complete":true}]}`)
+			body := fmt.Sprintf(`{"choices":[{"message":{"content":%q}}]}`, `{"reviews":[{"index":0,"complete":true,"hook_strong":true,"open_loop":"qual o resultado?","payoff_quote":"final chegou"},{"index":1,"complete":true,"hook_strong":true,"open_loop":"qual o resultado?","payoff_quote":"final chegou"}]}`)
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 		}
 		if requests == 2 {

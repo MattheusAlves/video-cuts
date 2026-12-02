@@ -48,9 +48,9 @@ func SelectorPrompt(cfg Config, sourceID string, ep Episode, t Transcript) strin
 	if cfg.Clip.LongForm {
 		fmt.Fprintf(&b, "Produza um vídeo longo para o YouTube, não um Short. A saída é horizontal e deve funcionar como um vídeo autônomo.\n")
 	} else {
-		fmt.Fprintf(&b, "O canal é NEUTRO, sem alinhamento partidário. Títulos curtos e provocativos em português (max 90 chars).\n")
+		fmt.Fprintf(&b, "Títulos curtos e provocativos em português (max 90 chars).\n")
 	}
-	fmt.Fprintf(&b, "O canal é NEUTRO, sem alinhamento partidário.\n\n")
+	fmt.Fprintf(&b, "O canal tem perspectiva editorial de direita. Priorize temas e argumentos relevantes para esse público, mantendo as falas fiéis ao contexto e sem inventar fatos ou distorcer posições.\n\n")
 	fmt.Fprintf(&b, "Fonte deste episódio: %s (canal: %s)\n", ep.Title, sourceID)
 	fmt.Fprintf(&b, "Duração total: %.0f segundos\n\n", ep.DurationS)
 	fmt.Fprintf(&b, "TAREFA:\n")
@@ -73,7 +73,7 @@ func SelectorPrompt(cfg Config, sourceID string, ep Episode, t Transcript) strin
 	fmt.Fprintf(&b, "   - hook_quote (citação literal curta do gancho, que ocorre nos primeiros 3 segundos)\n")
 	fmt.Fprintf(&b, "   - attention_signals (1-3 itens entre curiosity, surprise, strong_opinion, conflict, emotional_reaction, revelation, quotable_line, story_payoff, practical_value)\n")
 	fmt.Fprintf(&b, "   - virality_reason (PT-BR, uma frase específica explicando por que pode parar a rolagem/manter atenção; não prometa viralização)\n")
-	fmt.Fprintf(&b, "   - title (PT-BR <= 90 chars, com 1 emoji no máximo)\n")
+	fmt.Fprintf(&b, "   - title (PT-BR <= 90 chars, com 1 emoji no máximo): seja provocativo e específico, destacando tensão, surpresa ou uma pergunta que desperte curiosidade. Use apenas afirmações sustentadas pelo corte; não invente, exagere nem distorça o sentido.\n")
 	fmt.Fprintf(&b, "   - description (PT-BR 1-2 frases)\n")
 	fmt.Fprintf(&b, "   - hashtags (3-5 strings como #politica #brasil)\n")
 	fmt.Fprintf(&b, "   - rationale (PT-BR, 1 frase curta resumindo o motivo editorial)\n\n")
@@ -180,20 +180,21 @@ func (g *OpenAICompatChat) Complete(ctx context.Context, system, user string) (s
 
 // ParseCandidates extracts the JSON shape we asked the LLM for.
 func ParseCandidates(cfg Config, sourceID string, videoID string, raw string) ([]Candidate, error) {
+	type selectorClip struct {
+		Start            float64       `json:"start"`
+		End              float64       `json:"end"`
+		Score            float32       `json:"score"`
+		HookQuote        string        `json:"hook_quote"`
+		AttentionSignals []string      `json:"attention_signals"`
+		ViralityReason   string        `json:"virality_reason"`
+		Title            string        `json:"title"`
+		Description      string        `json:"description"`
+		Hashtags         []string      `json:"hashtags"`
+		Rationale        string        `json:"rationale"`
+		Story            StoryEvidence `json:"story"`
+	}
 	var resp struct {
-		Clips []struct {
-			Start            float64       `json:"start"`
-			End              float64       `json:"end"`
-			Score            float32       `json:"score"`
-			HookQuote        string        `json:"hook_quote"`
-			AttentionSignals []string      `json:"attention_signals"`
-			ViralityReason   string        `json:"virality_reason"`
-			Title            string        `json:"title"`
-			Description      string        `json:"description"`
-			Hashtags         []string      `json:"hashtags"`
-			Rationale        string        `json:"rationale"`
-			Story            StoryEvidence `json:"story"`
-		} `json:"clips"`
+		Clips []json.RawMessage `json:"clips"`
 	}
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		detail := strings.TrimSpace(raw)
@@ -203,7 +204,11 @@ func ParseCandidates(cfg Config, sourceID string, videoID string, raw string) ([
 		return nil, fmt.Errorf("selector returned invalid JSON: %w (%s)", err, detail)
 	}
 	out := make([]Candidate, 0, len(resp.Clips))
-	for _, c := range resp.Clips {
+	for _, entry := range resp.Clips {
+		var c *selectorClip
+		if err := json.Unmarshal(entry, &c); err != nil || c == nil {
+			continue
+		}
 		out = append(out, Candidate{
 			VideoID:          videoID,
 			SourceID:         sourceID,
@@ -219,6 +224,9 @@ func ParseCandidates(cfg Config, sourceID string, videoID string, raw string) ([
 			Rationale:        c.Rationale,
 			Story:            c.Story,
 		})
+	}
+	if len(resp.Clips) > 0 && len(out) == 0 {
+		return nil, fmt.Errorf("selector returned %d malformed clip entries", len(resp.Clips))
 	}
 	return out, nil
 }
@@ -420,10 +428,10 @@ func validCandidate(c Candidate, t Transcript, cfg Config, start, end float64) b
 // surrounding context; a positive review is required for every candidate.
 func reviewStories(ctx context.Context, provider ChatProvider, candidates []Candidate, t Transcript) ([]Candidate, error) {
 	var prompt strings.Builder
-	prompt.WriteString("Avalie cada corte de forma rigorosa. Aceite apenas se o próprio corte tiver contexto, desenvolvimento e conclusão clara, E se a fala literal indicada como gancho realmente abrir o corte nos primeiros 3 segundos e tiver potencial concreto de capturar atenção sem distorcer o sentido. Considere curiosidade, surpresa/revelação, opinião forte, conflito, reação emocional, frase memorável, payoff ou valor prático. Rejeite frases cortadas, respostas/desfechos fora do corte, ganchos genéricos ou enganosos e trechos que precisem do contexto anterior. Não deduza conclusão de texto fora do corte. O CONTEXTO é apenas para identificar cortes no meio do raciocínio. Retorne somente JSON {\"reviews\":[{\"index\":0,\"complete\":true,\"hook_strong\":true,\"reason\":\"...\"}]} com um item por índice.\n")
+	prompt.WriteString("Avalie cada corte de forma rigorosa. Aceite apenas se o próprio corte tiver contexto, desenvolvimento e conclusão clara, E se a fala literal indicada como gancho realmente abrir o corte nos primeiros 3 segundos e tiver potencial concreto de capturar atenção sem distorcer o sentido. Considere curiosidade, surpresa/revelação, opinião forte, conflito, reação emocional, frase memorável, payoff ou valor prático. Rejeite frases cortadas, respostas/desfechos fora do corte, ganchos genéricos ou enganosos e trechos que precisem do contexto anterior. Não deduza conclusão de texto fora do corte. O CONTEXTO é apenas para identificar cortes no meio do raciocínio. Identifique a pergunta ou promessa central criada pelo título e pela abertura (open_loop) e transcreva literalmente a resposta ou desfecho dentro do corte (payoff_quote). Uma declaração de intenção ou suspense não é resposta. Se o título ou a abertura promete provar uma acusação, explicar uma posição ou contestar um projeto, exija dentro do corte o motivo ou argumento concreto apresentado pela pessoa, não apenas a afirmação ou oposição. Se o argumento estiver depois do corte, rejeite. Compare o trecho DEPOIS para detectar respostas ou qualificações essenciais omitidas; se o corte promete uma decisão e não a revela, rejeite. Aceite somente se o payoff responder à promessa, for compreensível e não depender de continuação. Retorne somente JSON {\"reviews\":[{\"index\":0,\"complete\":true,\"hook_strong\":true,\"open_loop\":\"...\",\"payoff_quote\":\"citação literal\",\"reason\":\"...\"}]} com um item por índice.\n")
 	for i, c := range candidates {
 		fmt.Fprintf(&prompt, "\nCORTE %d (%.2f–%.2f):\n", i, c.Start, c.End)
-		fmt.Fprintf(&prompt, "GANCHO PROPOSTO: %q\nSINAIS: %s\nMOTIVO DE RETENÇÃO: %s\n", c.HookQuote, strings.Join(c.AttentionSignals, ", "), c.ViralityReason)
+		fmt.Fprintf(&prompt, "TÍTULO: %q\nGANCHO PROPOSTO: %q\nSINAIS: %s\nMOTIVO DE RETENÇÃO: %s\n", c.Title, c.HookQuote, strings.Join(c.AttentionSignals, ", "), c.ViralityReason)
 		var clip, before, after strings.Builder
 		for _, w := range t.Words {
 			switch {
@@ -431,7 +439,7 @@ func reviewStories(ctx context.Context, provider ChatProvider, candidates []Cand
 				fmt.Fprintf(&clip, "%s ", w.Word)
 			case w.End <= c.Start && w.End >= c.Start-15:
 				fmt.Fprintf(&before, "%s ", w.Word)
-			case w.Start >= c.End && w.Start <= c.End+15:
+			case w.Start >= c.End && w.Start <= c.End+60:
 				fmt.Fprintf(&after, "%s ", w.Word)
 			}
 		}
@@ -443,10 +451,12 @@ func reviewStories(ctx context.Context, provider ChatProvider, candidates []Cand
 	}
 	var response struct {
 		Reviews []struct {
-			Index      *int   `json:"index"`
-			Complete   *bool  `json:"complete"`
-			HookStrong *bool  `json:"hook_strong"`
-			Reason     string `json:"reason"`
+			Index       *int   `json:"index"`
+			Complete    *bool  `json:"complete"`
+			HookStrong  *bool  `json:"hook_strong"`
+			Reason      string `json:"reason"`
+			OpenLoop    string `json:"open_loop"`
+			PayoffQuote string `json:"payoff_quote"`
 		} `json:"reviews"`
 	}
 	if err := json.Unmarshal([]byte(raw), &response); err != nil {
@@ -462,8 +472,9 @@ func reviewStories(ctx context.Context, provider ChatProvider, candidates []Cand
 			return nil, fmt.Errorf("invalid or duplicate review index")
 		}
 		seen[*review.Index] = true
-		hookStrong := review.HookStrong == nil || *review.HookStrong
-		approved[*review.Index] = *review.Complete && hookStrong
+		hookStrong := review.HookStrong != nil && *review.HookStrong
+		c := candidates[*review.Index]
+		approved[*review.Index] = *review.Complete && hookStrong && strings.TrimSpace(review.OpenLoop) != "" && quoteNearEnd(review.PayoffQuote, c, t.Words)
 	}
 	var result []Candidate
 	for i, candidate := range candidates {
@@ -473,6 +484,37 @@ func reviewStories(ctx context.Context, provider ChatProvider, candidates []Cand
 	}
 	log.Printf("selector: story review accepted %d of %d candidates", len(result), len(candidates))
 	return result, nil
+}
+
+// quoteNearEnd grounds the review's claimed payoff in the closing words.
+func quoteNearEnd(quote string, c Candidate, words []Word) bool {
+	phrase := normalizedWords(quote)
+	if len(phrase) < 2 || len(phrase) > 40 {
+		return false
+	}
+	var tokens []string
+	var ends []float64
+	for _, w := range words {
+		if w.Start >= c.Start && w.End <= c.End {
+			for _, token := range normalizedWords(w.Word) {
+				tokens = append(tokens, token)
+				ends = append(ends, w.End)
+			}
+		}
+	}
+	for i := 0; i+len(phrase) <= len(tokens); i++ {
+		match := true
+		for j := range phrase {
+			if tokens[i+j] != phrase[j] {
+				match = false
+				break
+			}
+		}
+		if match && ends[i+len(phrase)-1] >= c.Start+(c.End-c.Start)/2 && c.End-ends[i+len(phrase)-1] <= 5 {
+			return true
+		}
+	}
+	return false
 }
 
 var allowedAttentionSignals = map[string]bool{
@@ -568,7 +610,7 @@ func hasStoryEvidence(c Candidate, words []Word) bool {
 			ends = append(ends, w.End)
 		}
 	}
-	if strings.TrimSpace(lastWord.Word) == "" || c.End-lastWord.End > 3 {
+	if strings.TrimSpace(lastWord.Word) == "" || c.End-lastWord.End > 3 || sentenceContinues(lastWord, words) {
 		return false
 	}
 	quotes := []string{c.Story.SetupQuote, c.Story.DevelopmentQuote, c.Story.ConclusionQuote}
@@ -605,6 +647,20 @@ func hasStoryEvidence(c Candidate, words []Word) bool {
 		next = last + 1
 	}
 	return true
+}
+
+// Reject a boundary within continuous speech when the transcript indicates no sentence end.
+func sentenceContinues(last Word, words []Word) bool {
+	text := strings.TrimSpace(last.Word)
+	if strings.ContainsAny(strings.TrimRight(text, "\"'”’)]}"), ".!?") {
+		return false
+	}
+	for _, w := range words {
+		if w.Start >= last.End && w.Start-last.End < 0.8 && strings.TrimSpace(w.Word) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func minFloat(a, b float64) float64 {

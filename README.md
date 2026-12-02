@@ -8,7 +8,7 @@ Review and upload are manual.
 
 Run commands from this directory. The project needs Go, yt-dlp, ffmpeg,
 ffprobe, whisper.cpp and a multilingual Whisper model. Configure their paths in
-`config.yaml`. Put `OPENCODE_API_KEY=...` in `.env` and restrict access to the
+`config.yaml`. Copy `.env.example` to `.env`, set `OPENCODE_API_KEY`, and restrict access to the
 file (`chmod 600 .env`). Do not put the key in `config.yaml`.
 The Go command loads simple `KEY=value` assignments from `.env`; variables
 already exported in the shell take precedence. Restart the backend after edits.
